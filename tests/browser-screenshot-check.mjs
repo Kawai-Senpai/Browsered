@@ -81,8 +81,9 @@ try {
   async function choose(mode) {
     const tabId = await evaluate(worker, `chrome.tabs.create({ url: ${JSON.stringify(popupUrl)}, active: false }).then(tab => tab.id)`);
     const popup = await eventually(() => browser.targets.listPages().find((target) => target.info.url === popupUrl), 'screenshot popup');
-    await eventually(() => evaluate(popup, 'document.readyState === "complete" && document.querySelectorAll("button[data-mode]").length === 3'), 'popup controls');
+    await eventually(() => evaluate(popup, 'document.readyState === "complete" && document.querySelectorAll("button[data-mode]").length === 4'), 'popup controls');
     if (mode === 'visible') {
+      await eventually(() => evaluate(popup, '!document.querySelector("#copy-shortcut").hidden'), 'displayed copy shortcut');
       await popup.session.send('Emulation.setDeviceMetricsOverride', { width: 120, height: 560, deviceScaleFactor: 1, mobile: false });
       const layout = await evaluate(popup, `({
         width: document.body.getBoundingClientRect().width,
@@ -214,9 +215,12 @@ try {
   const pointer = (type, x, y, buttons) => page.session.send('Input.dispatchMouseEvent', {
     type, x, y, buttons, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1,
   });
-  await pointer('mousePressed', 180, 200, 1);
-  await pointer('mouseMoved', 68, 105, 1);
-  await pointer('mouseReleased', 68, 105, 0);
+  async function dragRegion() {
+    await pointer('mousePressed', 180, 200, 1);
+    await pointer('mouseMoved', 68, 105, 1);
+    await pointer('mouseReleased', 68, 105, 0);
+  }
+  await dragRegion();
   const region = await capturePreview();
   await dismissRegion();
   const dpr = await evaluate(page, 'window.devicePixelRatio');
@@ -228,6 +232,49 @@ try {
   await closePreview(region.tab);
   assert.equal(await evaluate(page, `!!${overlay}`), false);
   console.log('PASS reverse drag crops the right part of a scrolled page without the overlay');
+
+  // Intercept the OS write in whichever extension context supports it.
+  const interceptClipboard = `Object.defineProperty(navigator.clipboard, 'write', {
+    value: async ([item]) => {
+      const png = await item.getType('image/png');
+      const bytes = new Uint8Array(await png.arrayBuffer());
+      const chunks = [];
+      for (let offset = 0; offset < bytes.length; offset += 24576) {
+        chunks.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + 24576))));
+      }
+      globalThis.copiedSnip = chunks.join('');
+    }
+  });`;
+  const workerClipboard = await evaluate(worker, 'typeof navigator.clipboard?.write === "function" && typeof ClipboardItem === "function"');
+  const inSourcePage = (func) => evaluate(worker,
+    `chrome.scripting.executeScript({target: {tabId: ${sourceTab.id}}, func: ${func}}).then(([value]) => value.result)`);
+  if (workerClipboard) {
+    await evaluate(worker, interceptClipboard);
+  } else {
+    await inSourcePage(`() => { ${interceptClipboard} }`);
+  }
+  const readClipboard = () => workerClipboard
+    ? evaluate(worker, 'globalThis.copiedSnip')
+    : inSourcePage('() => globalThis.copiedSnip');
+  const previousTabs = await evaluate(worker, 'chrome.tabs.query({}).then(tabs => tabs.map(tab => tab.id).sort())');
+  const previousFiles = (await readdir(join(home, 'capsules'))).sort();
+  // Return keyboard focus to the page after closing the screenshot preview.
+  await page.session.send('Page.bringToFront');
+  await pointer('mousePressed', 15, 50, 1);
+  await pointer('mouseReleased', 15, 50, 0);
+  await eventually(() => evaluate(page, 'document.hasFocus()'), 'focus on the source page');
+  const modifiers = process.platform === 'darwin' ? 12 : 10;
+  const shortcut = { key: 'X', code: 'KeyX', windowsVirtualKeyCode: 88, nativeVirtualKeyCode: 88, modifiers };
+  await page.session.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...shortcut });
+  await page.session.send('Input.dispatchKeyEvent', { type: 'keyUp', ...shortcut });
+  await eventually(() => evaluate(page, `!!${overlay}`), 'direct copy selection overlay opened by the shortcut');
+  await dragRegion();
+  const snip = await eventually(readClipboard, 'direct clipboard PNG');
+  assert.equal(snip, region.bytes, 'direct copy should contain the same cropped PNG');
+  assert.deepEqual(await evaluate(worker, 'chrome.tabs.query({}).then(tabs => tabs.map(tab => tab.id).sort())'), previousTabs);
+  assert.deepEqual((await readdir(join(home, 'capsules'))).sort(), previousFiles);
+  assert.equal(await evaluate(page, `!!${overlay}`), false);
+  console.log('PASS the Select and copy shortcut sends the cropped PNG without a new tab or download');
 } finally {
   await registry.closeAll();
   stores.close();

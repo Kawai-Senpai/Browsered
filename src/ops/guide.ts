@@ -168,13 +168,14 @@ const FAMILY_NOTES: Record<string, string> = {
   workflow:
     'Workflows replay tool calls, not recorded input events. Steps are re-validated and dispatched through the same handlers a model calls, so a replayed step behaves identically to a direct call. Save durable locators, never snapshot refs.',
   attention: 'Predict visual hierarchy and gaze on saved PNG screenshots with locally installed HotGaze. Pair the heatmap with layout checks to investigate clutter.',
+  study: 'Hand the browser to a human with study.start. Use study.mark for their own feedback and study.stop for measured cursor and click maps, observed friction signals and an event timeline.',
   skeleton:
     'Loading placeholders measured from the real UI rather than hand-tuned, following boneyard\'s extraction rules. Leaves become bones; a container that paints a surface of its own becomes a lighter bone underneath its children, so a card reads as a card. Bones are keyed by DOM position, so an element that only exists at desktop widths is recorded as absent elsewhere instead of shifting every later bone.',
   debugger:
     'Real breakpoints, not logging. The pause is genuine: the page is stopped, and you must resume it or the tab stays frozen for the human too.',
   inspector:
     'inspector.pick hands element selection to the human in the browser window, which is the fastest way to resolve "this button here" when a selector is hard to describe.',
-  visual: 'Use visual.review for an annotated phone and desktop review. Approve a stable report as a baseline to see what changed. Use visual.inspect_target when a visible control is covered.',
+  visual: 'Use visual.nudges for optional layout evidence during normal browsing, visual.review for an annotated phone and desktop review, and visual.inspect_target when a visible control is covered.',
   time: 'time.run advances the clock and fires every timer that comes due, so a 60-second interval fires 30 times under a 30-minute run. time.jump leaps forward firing each timer once, which is the "closed the laptop for three hours" case. They find different bugs.',
   fault:
     'Dry-run every pattern with fault.test before injecting. `**` spans the host, so a pattern meant for the API routinely takes out the frontend route as well and the page never loads.',
@@ -245,6 +246,18 @@ const TOOL_NOTES: Record<string, ToolNote> = {
     when: 'Handing the browser to a human, or taking it back.',
     how: 'Sets a per-browser mode that every mutating handler checks. Under "observe" and "paused", mutating tools refuse with control_denied while every read still works.',
     caveats: ['js.evaluate counts as mutating and is refused under observe; use page.expect or page.extract_text for read-only probing.'],
+  },
+  'study.start': {
+    when: 'Letting a person complete a usability task while Browsered observes.',
+    how: 'Prepare the page, start with a task, keep study_id, and invite the participant to drive the visible window.',
+    caveats: ['Starting from headless relaunches the browser. Launch headed before preparing an unsaved page state.'],
+    examples: ['study.start { "task":"Find where to update your billing address" }'],
+    see_also: ['study.status', 'study.mark', 'study.stop'],
+  },
+  'study.stop': {
+    when: 'The participant finishes and you want their interaction evidence.',
+    how: 'Use the study_id from study.start. Read the timeline and heatmaps, then verify potential friction against participant notes and recorded evidence.',
+    see_also: ['study.mark', 'artifact.read'],
   },
   'page.snapshot': {
     when: 'Before driving a flow. It is what tells you what is on screen and gives you refs to act on.',
@@ -442,6 +455,12 @@ const TOOL_NOTES: Record<string, ToolNote> = {
       'Unsupplied variables fall back to WORKFLOW_VAR_<NAME> in the environment, which keeps credentials out of the saved file.',
       'A run that dispatched every action but changed nothing is reported as a failure. That is deliberate: a false green is worse than no replay at all.',
     ],
+  },
+  'visual.nudges': {
+    when: 'Watching for possible clipping, overflow, overlap, obscuration, or low contrast while exploring a UI.',
+    how: 'Enable nudges for the browser. Inspect visual_nudges in ordinary page tool results and verify findings before making changes.',
+    examples: ['visual.nudges { "enabled":true, "ignore_selectors":[".intentional-overlay"] }', 'visual.nudges { "enabled":false }'],
+    see_also: ['visual.review', 'visual.inspect_target'],
   },
   'visual.review': {
     when: 'After a UI change, to review mobile clipping, alignment, consistency, and predicted attention together.',
@@ -1293,6 +1312,11 @@ export async function guideList(
 
 const TASK_ROUTES = [
   {
+    task: 'Hand the browser to a human for a usability test', tool: 'study.start',
+    symptom: /usability (?:test|study)|human interaction|record.{0,25}(?:my mouse|participant|human browsing)|where.{0,15}(?:i|users) struggle/,
+    needs: 'Give the participant a task. Save study_id, add their comments with study.mark, then call study.stop.',
+  },
+  {
     task: 'Launch a separate Patchright browser for a task', tool: 'browser.launch',
     args: { profile: 'patchright-task', launch_engine: 'patchright', headless: true },
     symptom: /\bpatchright\b/,
@@ -1301,6 +1325,11 @@ const TASK_ROUTES = [
   {
     task: 'Review the current page on phone and desktop', tool: 'visual.review', args: { widths: [320, 414, 1280] },
     symptom: /visual (?:qa|review|regression|baseline)|review.{0,22}layout|spacing|alignment|screenshot diff|compare.{0,24}before.{0,8}after/,
+  },
+  {
+    task: 'Get layout nudges while exploring the page', tool: 'visual.nudges', args: { enabled: true },
+    symptom: /visual nudges?|layout nudges?|(?:flag|catch|spot).{0,30}(?:clipping|overlap|overflow|low contrast).{0,25}(?:while|during)|(?:while|during).{0,30}(?:detect|flag|catch).{0,30}(?:clipping|overflow|overlap)/,
+    needs: 'Check visual_nudges on subsequent page tool results and confirm each finding before editing.',
   },
   {
     task: 'Check what receives the click at a visible control', tool: 'visual.inspect_target',

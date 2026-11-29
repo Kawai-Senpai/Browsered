@@ -2,11 +2,24 @@ import { storeCapture, takeCapture } from './captures.js';
 
 const title = 'Browsered Screenshot';
 const modes = {
+  'region-copy': 'Select and copy',
   region: 'Select an area',
   visible: 'Capture visible area',
   full: 'Capture full page',
 };
 const capturing = new Set();
+const workerCanCopy = typeof navigator.clipboard?.write === 'function' && typeof ClipboardItem === 'function';
+
+async function encodePng(image) {
+  if (image.size > 32 * 1024 * 1024) throw new Error('This snip is too large to copy. Select a smaller area.');
+  const bytes = new Uint8Array(await image.arrayBuffer());
+  let encoded = '';
+  // Use chunks divisible by three so only the last chunk can add padding.
+  for (let offset = 0; offset < bytes.length; offset += 24_576) {
+    encoded += btoa(String.fromCharCode(...bytes.subarray(offset, offset + 24_576)));
+  }
+  return encoded;
+}
 let nextViewportCapture = 0;
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -203,6 +216,13 @@ async function capture(tab, mode, selection) {
       if (selection) image = await crop(image, selection.clip, view);
     }
     await currentPage(tab);
+    if (mode === 'region-copy') {
+      if (workerCanCopy) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': image })]);
+        return;
+      }
+      return { png: await encodePng(image) };
+    }
     const host = new URL(tab.url).hostname.replace(/[^a-z0-9.-]/gi, '-');
     const date = new Date().toISOString().replace(/[:.]/g, '-');
     await showCapture(image, `screenshot-${host}-${mode}-${date}.png`, current);
@@ -211,16 +231,31 @@ async function capture(tab, mode, selection) {
   }
 }
 
+async function startSelection(tabId, copyOnly) {
+  const [{ documentId }] = await chrome.scripting.executeScript({ target: { tabId }, files: ['selection.js'] });
+  const [{ result: started }] = await chrome.scripting.executeScript({
+    target: { tabId, documentIds: [documentId] },
+    args: [copyOnly, workerCanCopy],
+    func: (copyOnly, copyInWorker) => {
+      const start = globalThis.browseredStartScreenshotSelection;
+      delete globalThis.browseredStartScreenshotSelection;
+      if (copyOnly && !copyInWorker && !navigator.clipboard?.write) return false;
+      start(copyOnly, copyInWorker);
+      return true;
+    },
+  });
+  if (!started) throw new Error('Direct copy needs a secure page in this Chromium version.');
+}
+
 async function run(tab, mode, selection) {
   try {
     requireActivePage(tab);
     await setError(tab.id);
-    if (mode === 'region' && !selection) {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['selection.js'] });
-    } else {
-      await capture(tab, mode, selection);
+    if ((mode === 'region' || mode === 'region-copy') && !selection) {
+      await startSelection(tab.id, mode === 'region-copy');
+      return { ok: true };
     }
-    return { ok: true };
+    return { ok: true, ...await capture(tab, mode, selection) };
   } catch (error) {
     const message = error.message || 'Screenshot failed. Try again.';
     await setError(tab?.id, message);
@@ -230,6 +265,10 @@ async function run(tab, mode, selection) {
 
 chrome.contextMenus.onClicked.addListener(({ menuItemId }, tab) => {
   if (Object.hasOwn(modes, menuItemId)) void run(tab, menuItemId);
+});
+
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command === 'region-copy') void run(tab, command);
 });
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
@@ -243,8 +282,12 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     const { x, y, width, height } = message.clip ?? {};
     const { scrollX, scrollY } = message;
     if (![x, y, width, height, scrollX, scrollY].every(Number.isFinite) || width < 1 || height < 1) return;
-    run(sender.tab, 'region', { documentId: sender.documentId, clip: { x, y, width, height }, scrollX, scrollY })
+    const mode = message.copyOnly === true ? 'region-copy' : 'region';
+    run(sender.tab, mode, { documentId: sender.documentId, clip: { x, y, width, height }, scrollX, scrollY })
       .then(respond);
     return true;
+  }
+  if (message?.mode === 'region-copy-failed' && sender.tab && sender.frameId === 0) {
+    void setError(sender.tab.id, 'Could not copy the snip. Keep the page focused and try again.');
   }
 });

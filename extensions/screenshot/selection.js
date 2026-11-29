@@ -1,4 +1,4 @@
-(() => {
+globalThis.browseredStartScreenshotSelection = (copyOnly, copyInWorker) => {
   globalThis.browseredCancelScreenshotSelection?.();
 
   const previousFocus = document.activeElement;
@@ -22,7 +22,7 @@
     'box-shadow:0 4px 20px #0d15265e;font:500 13px/1.4 system-ui,sans-serif;cursor:default;';
   cancel.style.cssText = 'font:inherit;color:inherit;background:#34445b;border:0;border-radius:6px;' +
     'padding:4px 8px;cursor:pointer;';
-  hint.append('Drag to select an area', cancel);
+  hint.append(copyOnly ? 'Drag an area to copy it' : 'Drag to select an area', cancel);
   cancel.textContent = 'Cancel';
   shadow.append(selection, hint);
 
@@ -81,10 +81,26 @@
     }
     const { scrollX, scrollY } = window;
     remove();
-    // Let the compositor paint once with the selection controls gone.
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      chrome.runtime.sendMessage({ mode: 'region-selected', clip: rect, scrollX, scrollY }).catch(() => {});
-    }));
+    // Begin the clipboard write during pointerup on older Chromium. The PNG
+    // promise waits for the overlay to disappear before the worker captures.
+    const request = new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      .then(() => chrome.runtime.sendMessage({ mode: 'region-selected', copyOnly, clip: rect, scrollX, scrollY }));
+    if (copyOnly && !copyInWorker) {
+      const image = request.then((response) => {
+        if (!response?.ok || !response.png) throw new Error('No snip was captured.');
+        const raw = atob(response.png);
+        const bytes = new Uint8Array(raw.length);
+        for (let index = 0; index < raw.length; index++) bytes[index] = raw.charCodeAt(index);
+        return new Blob([bytes], { type: 'image/png' });
+      });
+      navigator.clipboard.write([new ClipboardItem({ 'image/png': image })]).catch(() => {
+        void request.then((response) => {
+          if (response?.ok) return chrome.runtime.sendMessage({ mode: 'region-copy-failed' });
+        }).catch(() => {});
+      });
+    } else {
+      void request.catch(() => {});
+    }
   });
   overlay.addEventListener('pointercancel', remove);
   overlay.addEventListener('contextmenu', (event) => event.preventDefault());
@@ -98,4 +114,4 @@
   document.documentElement.append(overlay);
   overlay.showPopover();
   overlay.focus({ preventScroll: true });
-})();
+};

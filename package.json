@@ -39,6 +39,8 @@
     "test:discovery": "node tests/discovery-check.mjs",
     "test:launch-config": "npm run build && node tests/launch-config-check.mjs",
     "test:extension": "node tests/extension-check.mjs && node tests/browser-screenshot-check.mjs",
+    "test:study": "node tests/study-check.mjs",
+    "test:nudges": "node tests/visual-nudges-check.mjs",
     "test:http": "node tests/http-smoke.mjs",
     "test:live": "node tests/mcp-live.mjs",
     "test:live:headed": "node tests/mcp-live.mjs --headed",

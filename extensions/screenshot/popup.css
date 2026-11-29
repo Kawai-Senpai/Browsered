@@ -60,6 +60,7 @@ button:disabled { cursor: wait; opacity: .65; }
 strong, small { display: block; }
 strong { font-weight: 650; }
 small { font-size: 11px; color: var(--subtle); }
+kbd { margin-inline-start: 4px; color: var(--subtle); font: 500 10px system-ui, sans-serif; white-space: nowrap; }
 
 .icon {
   position: relative;

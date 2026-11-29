@@ -514,8 +514,9 @@ export class BrowserInstance {
     return target;
   }
 
-  onClosed(listener: (reason: string) => void): void {
+  onClosed(listener: (reason: string) => void): () => void {
     this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
   }
 
   private handleGone(reason: string): void {

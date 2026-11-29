@@ -8,6 +8,7 @@ import { DOCUMENT_TOOLS } from './document-tools.js';
 import { setToolInvoker } from '../ops/workflow.js';
 import { setToolCatalog } from '../ops/guide.js';
 import { afterAction, beforeAction } from '../ops/qa.js';
+import { afterVisualAction } from '../ops/visual-nudges.js';
 
 const log = createLogger('mcp');
 const TOOLS = [...CORE_TOOLS, ...DOCUMENT_TOOLS];
@@ -101,12 +102,16 @@ export function createMcpServer(ctx: OpsContext): McpServer {
           ? `This Browsered server exposes ${[...new Set(tools.map(tool => tool.name.split('.')[0]))].join(', ')}. ` +
             'Use guide.search for the user’s task or symptom and guide.tool for examples. ' +
             (families.has('browser') ? launcherInstructions + ' ' : '') +
-            (families.has('visual') ? 'For frontend QA, use visual.review. For a visible control that cannot be clicked, use visual.inspect_target.' : '')
+            (families.has('study') ? 'Use study.start and study.stop to record a human usability session. ' : '') +
+            (families.has('visual') ? 'For frontend QA, use visual.review. Enable visual.nudges for layout evidence during normal page actions. For a visible control that cannot be clicked, use visual.inspect_target.' : '')
           : 'A continuously-recording Chromium with programmable DevTools.\n\n' +
         'Network, console, exceptions and navigations are recorded the whole time, ' +
         'whether or not you asked for them, so queries about the past always work. ' +
         'A browser is launched automatically the first time a tool needs one.\n\n' +
         launcherInstructions + '\n\n' +
+        'For human usability testing, prepare the page, call study.start with a task, then invite the user to explore the visible window. ' +
+        'Keep the returned study_id. Add feedback with study.mark and call study.stop when the user finishes. ' +
+        'Use its measured heatmap, timeline and interaction signals as leads, and check them against the user’s account and recorded evidence.\n\n' +
         'New here? Call guide.orient once: it returns every tool family, what each ' +
         'is for, which tool fits the situations that come up most, and the techniques ' +
         'sessions habitually skip. One call beats discovering 200+ tools by trial.\n\n' +
@@ -114,6 +119,7 @@ export function createMcpServer(ctx: OpsContext): McpServer {
         'Follow a relevant suggested call instead of listing every tool. ' +
         'For frontend visual QA after UI changes, run visual.review on the affected state for annotated phone and desktop captures. ' +
         'It checks mobile overflow, clipped controls, low text contrast, typography drift, and inconsistent button heights. ' +
+        'During UI exploration, visual.nudges{enabled:true} can surface possible layout issues in ordinary page tool results. Verify the evidence against design intent before editing. ' +
         'Use the project design tokens as the size rules when available.\n\n' +
         'When reviewing visual hierarchy, CTA prominence, or clutter, use attention.analyze before drawing conclusions. ' +
         'Capture page.screenshot with {mode:"viewport",format:"png",return_image:false}, then pass artifact.artifact_id as screenshot_id. ' +
@@ -270,8 +276,9 @@ export function createMcpServer(ctx: OpsContext): McpServer {
         try {
           const payload = await tool.handler(ctx, args ?? {}, toolRun(extra));
           afterAction(pending, payload);
+          const nudges = await afterVisualAction(ctx, tool.name, payload);
           log.debug(`${tool.name} ok in ${Date.now() - started}ms`);
-          return renderResult(payload);
+          return renderResult(nudges ? { ...payload, visual_nudges: nudges } : payload);
         } catch (err) {
           log.warn(`${tool.name} failed in ${Date.now() - started}ms`, err);
           return renderError(err);

@@ -69,8 +69,9 @@ export class TargetManager {
     private readonly resolveHandle: (info: TargetInfo, sessionId: string, parent: string | null) => string,
   ) {}
 
-  onAttached(listener: AttachListener): void {
+  onAttached(listener: AttachListener): () => void {
     this.attachListeners.add(listener);
+    return () => this.attachListeners.delete(listener);
   }
 
   onDetached(listener: DetachListener): void {

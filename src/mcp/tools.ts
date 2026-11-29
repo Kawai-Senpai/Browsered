@@ -4,6 +4,7 @@ import * as artifactOps from '../ops/artifact.js';
 import * as appStateOps from '../ops/appstate.js';
 import * as attentionOps from '../ops/attention.js';
 import * as visualOps from '../ops/visual-review.js';
+import * as nudgeOps from '../ops/visual-nudges.js';
 import * as auditOps from '../ops/audit.js';
 import * as batchOps from '../ops/batch.js';
 import * as browserOps from '../ops/browser.js';
@@ -23,6 +24,7 @@ import * as layerViewOps from '../ops/layer-view.js';
 import * as locatorOps from '../ops/locator.js';
 import * as networkOps from '../ops/network.js';
 import * as qaOps from '../ops/qa.js';
+import * as studyOps from '../ops/study.js';
 import * as pageOps from '../ops/page.js';
 import * as profilerOps from '../ops/profiler.js';
 import * as sensorOps from '../ops/sensors.js';
@@ -175,6 +177,16 @@ export function op<A>(
 }
 
 export const TOOLS: ToolDef[] = [
+  {
+    name: 'visual.nudges',
+    description: 'Turn optional visual nudges on or off for this browser. While enabled, common page tool results can include evidence of clipping, document overflow, overlapping or covered text and controls, and low contrast. Verify candidates before changing the UI.',
+    schema: {
+      ...browserId,
+      enabled: z.boolean().optional().describe('Omit to read the current setting.'),
+      ignore_selectors: z.array(cssSelector).max(20).optional().describe('Intentional overlays, truncation, or decorative elements to ignore.'),
+    },
+    handler: op(nudgeOps.configure),
+  },
   {
     name: 'visual.review',
     description: 'Start here for visual QA after a UI change. Review the current page at phone and desktop widths with annotated screenshots, contrast, clipping, typography, alignment, spacing, predicted attention and optional baseline diffs.',
@@ -2636,6 +2648,38 @@ export const TOOLS: ToolDef[] = [
   },
 
   /* ----------------------------------- QA --------------------------------- */
+  {
+    name: 'study.start',
+    description: 'Hand Browsered to a human for a timed interaction study. Opens the managed browser visibly if needed, sets observe control, and records pointer movement, hover, clicks, scrolling and timing in its web tabs.',
+    schema: {
+      browser_id: z.string().optional(),
+      task: z.string().trim().min(1).max(500).describe('A task for the participant, such as "Find where to update billing details".'),
+      max_minutes: z.number().min(1).max(60).optional().describe('Automatic stop after this many minutes. Default 30.'),
+    },
+    handler: op(studyOps.start),
+  },
+  {
+    name: 'study.status',
+    description: 'Check how much human interaction has been collected, or retrieve the finished interaction study report references.',
+    schema: { study_id: z.string() },
+    handler: op(studyOps.status),
+    readOnly: true,
+  },
+  {
+    name: 'study.mark',
+    description: 'Add a timestamped note from the participant, such as what they expected to happen or what they were looking for.',
+    schema: { study_id: z.string(), note: z.string().trim().min(1).max(1000) },
+    handler: op(studyOps.mark),
+  },
+  {
+    name: 'study.stop',
+    description: 'Finish a human interaction study and return an event timeline, measured heatmaps, and a report of possible usability friction. Optionally score a supplied screenshot with the existing predicted-attention model for comparison.',
+    schema: {
+      study_id: z.string(),
+      attention_screenshot_id: z.string().optional().describe('Screenshot artifact from the corresponding page and layout for the optional predicted-attention overlay.'),
+    },
+    handler: op(studyOps.stop),
+  },
   {
     name: 'qa.record_start',
     description:

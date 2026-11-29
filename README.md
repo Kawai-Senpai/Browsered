@@ -843,6 +843,25 @@ started HTTP servers, use the same launcher with `--http`.
 
 ## Visual review and baselines
 
+For passive checks during an ordinary MCP browsing flow, turn on nudges for the
+browser you are testing. Subsequent page actions such as navigation, clicks,
+scrolling, and snapshots can include `visual_nudges` alongside their usual result.
+
+```text
+visual.nudges {"enabled": true, "browser_id": "br_...", "ignore_selectors": [".intentional-overlay"]}
+visual.nudges {"enabled": false, "browser_id": "br_..."}
+```
+
+Pass only `browser_id` to check the setting. Nudges are off by default and pause
+during human handover. They check the current viewport for overflow, clipped
+controls or text, overlapping text, covered content, and text contrast on simple
+backgrounds. Each finding includes a selector and measured evidence. Check the UI
+before editing. Intentional overlap and scrollable regions can be valid designs.
+The checks are bounded and can miss issues. Use `visual.inspect_target` to check
+which element covers a control, or `visual.review` to inspect several widths.
+The detection approach draws on [ReDeCheck](https://philmcminn.com/publications/walsh2017a.pdf)
+and the [WCAG contrast criteria](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html).
+
 Use `visual.review` on the current page after a UI change. It runs the layout
 and design audit at 320, 414, and 1280 CSS px by default and returns an HTML
 report with annotated captures, attention overlays, and a JSON evidence artifact.
@@ -1188,12 +1207,56 @@ They assert behaviour, not that a call returned:
 
 ---
 
+## Human interaction studies
+
+Navigate Browsered to the page and call `study.start` with a task for the
+participant. Browsered reveals a managed headless browser if needed and switches
+the returned browser to observe mode. Use the new `browser_id` after a reveal.
+Start with a headed browser when the task depends on unsaved page state.
+Keep the returned `study_id`, let the
+participant explore, and call `study.mark` when they tell you what they expected
+or where they got stuck. Call `study.stop` when they finish. The previous
+control mode is restored if the browser is still in observe mode.
+
+```text
+study.start { "task": "Find where to update your billing address" }
+study.mark  { "study_id": "<returned ID>", "note": "I expected this label to be a link." }
+study.stop  { "study_id": "<returned ID>" }
+```
+
+The report combines timestamped observations, participant notes, document-space
+pointer and click heatmaps, and an evidence window for Browsered's normal
+network and console tools. An optional `attention_screenshot_id` lets
+`study.stop` return Browsered's existing predicted-attention overlay for a
+corresponding screenshot alongside the measured report.
+
+The study records sampled pointer movement, control hovers, clicks, disabled
+attempts, focus transitions, wheel and scroll behavior, route changes, and
+available click-to-paint timings in top-level HTTP(S) documents. It excludes
+typed values, keystroke identities, URL queries and fragments, embedded frames,
+and browser chrome. Labels can still contain page text. The study stops
+automatically after 30 minutes by default or when Browsered detects the browser
+closing. Use the report as a set of leads, then ask the participant what they
+were doing at the flagged moments.
+
+The design follows [Microsoft Clarity's behavioral signals](https://learn.microsoft.com/en-us/clarity/insights/semantic-metrics)
+and [W3C Event Timing](https://www.w3.org/TR/event-timing/). Research on
+[cursor and gaze during search](https://jeffhuang.com/papers/GazeCursor_CHI12.pdf)
+and [think-aloud usability tests](https://arxiv.org/abs/2307.05171) found the
+relationship varies with the activity. Browsered labels these maps as pointer
+and click activity and keeps participant notes and predicted attention distinct.
+
 ## Screenshots from the browser
 
 Right-click an HTTP or HTTPS page in a headed Browsered window and open
 **Browsered Screenshot**. You can also open **Browsered Screenshot** from
 Chromium's Extensions menu and pin it to the toolbar.
 
+- **Select and copy** copies the snip as soon as you release the mouse, without
+  opening a preview or saving a file. On older Chromium, open an HTTPS page or
+  another secure context such as localhost.
+  Press **Ctrl+Shift+X** (**Command+Shift+X** on macOS) to start without opening
+  the menu. Change the binding from `chrome://extensions/shortcuts`.
 - **Select an area** lets you drag a box and release to capture it. Press Escape
   or use Cancel to dismiss the selection.
 - **Capture visible area** captures the part of the page on screen.

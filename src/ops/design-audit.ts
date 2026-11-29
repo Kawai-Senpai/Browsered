@@ -10,6 +10,11 @@ export interface DesignAuditOptions {
 // Runs against computed styles in Chromium. It does not edit the page or install dependencies.
 export const DESIGN_AUDIT = String.raw`(options, requestedWidth) => {
   const doc = document.documentElement;
+  const live = options.live === true;
+  const deadline = performance.now() + 100;
+  const ignore = (options.ignore_selectors ?? []).filter(selector => {
+    try { doc.matches(selector); return true; } catch { return false; }
+  });
   const styleCache = new WeakMap();
   const styleOf = el => {
     if (!styleCache.has(el)) styleCache.set(el, getComputedStyle(el));
@@ -28,12 +33,23 @@ export const DESIGN_AUDIT = String.raw`(options, requestedWidth) => {
     }
     return parts.join(' > ');
   };
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 1;
-  const ctx = canvas.getContext('2d', {willReadFrequently:true});
+  let ctx;
   const colors = new Map();
   const rgba = color => {
     if (!colors.has(color)) {
+      const reference = /^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/.exec(color);
+      if (live && reference) {
+        const [, r, g, b, a] = reference;
+        const parsed = [Number(r)/255,Number(g)/255,Number(b)/255,a === undefined ? 1 : Number(a)];
+        colors.set(color, parsed);
+        return parsed;
+      }
+      if (live) return null;
+      if (!ctx) {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 1;
+        ctx = canvas.getContext('2d', {willReadFrequently:true});
+      }
       ctx.clearRect(0,0,1,1);
       ctx.fillStyle = color;
       ctx.fillRect(0,0,1,1);
@@ -59,7 +75,9 @@ export const DESIGN_AUDIT = String.raw`(options, requestedWidth) => {
           style.backgroundBlendMode !== 'normal' || style.backdropFilter !== 'none') return null;
       if (combined[3] < 1) {
         if (style.backgroundImage !== 'none' || style.backgroundClip === 'text') return null;
-        combined = over(combined,rgba(style.backgroundColor));
+        const fill = rgba(style.backgroundColor);
+        if (!fill) return null;
+        combined = over(combined,fill);
       }
     }
     const scheme = styleOf(doc).colorScheme.split(' ');
@@ -111,15 +129,44 @@ export const DESIGN_AUDIT = String.raw`(options, requestedWidth) => {
     }
     return false;
   };
+  const paintBounds = [];
+  const vw = doc.clientWidth;
+  const vh = doc.clientHeight;
+  const inView = rect => rect.right > 0 && rect.left < vw && rect.bottom > 0 && rect.top < vh;
+  const insideHorizontalScroller = el => {
+    for (let parent = el.parentElement; parent && parent !== document.scrollingElement; parent = parent.parentElement) {
+      if (parent.scrollWidth > parent.clientWidth + 2 && ['auto','scroll'].includes(styleOf(parent).overflowX)) return true;
+    }
+    return false;
+  };
+  function* liveElements() {
+    if (!document.body) return;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+    for (let i = 0, el; i < 1500 && performance.now() < deadline && (el = walker.nextNode()); i++) yield el;
+  }
+  const coveredBy = (el, rect) => {
+    const left = Math.max(0, rect.left), right = Math.min(vw, rect.right);
+    const top = Math.max(0, rect.top), bottom = Math.min(vh, rect.bottom);
+    if (right - left < 6 || bottom - top < 6) return null;
+    const hits = [.25, .5, .75].map(fraction =>
+      document.elementFromPoint(left + (right - left) * fraction, (top + bottom) / 2));
+    if (hits.some(hit => !hit || hit.contains(el) || el.contains(hit) ||
+        hit.closest('dialog[open],[aria-modal="true"]') || ignore.some(selector => hit.closest(selector)))) return null;
+    return hits[1];
+  };
   let contrastChecked = 0;
   let contrastUnknown = 0;
   let gradients = 0;
   const gradientSamples = [];
-  for (const el of document.body?.querySelectorAll('*') || []) {
+  if (live && doc.scrollWidth > vw + 2) sample('document_horizontal_overflow', {
+    selector: 'html', viewport_width: vw, document_width: doc.scrollWidth,
+  });
+  for (const el of live ? liveElements() : (document.body?.querySelectorAll('*') || [])) {
     if (el.closest('script,style,template,svg,[inert]') || !visible(el) || visuallyHidden(el)) continue;
+    if (ignore.some(selector => el.closest(selector))) continue;
     const style = styleOf(el);
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 1 || rect.height <= 1) continue;
+    if (rect.width <= 1 || rect.height <= 1 || (live && !inView(rect))) continue;
     const disabled = el.closest(':disabled,[aria-disabled="true"]');
     const isButton = el.matches(button);
     const isControl = isButton || el.matches(otherControls);
@@ -136,34 +183,41 @@ export const DESIGN_AUDIT = String.raw`(options, requestedWidth) => {
         el.closest('h1,h2,h3,h4,h5,h6')?.localName ??
         (el.closest('code,kbd,samp,pre') ? 'code' : el.closest('sup,sub') ? 'annotation' :
         el.closest('nav') ? 'navigation' : el.closest('small,figcaption,caption') ? 'caption' : 'body');
-      sizes(semanticRole,size,locator(el));
+      if (!live) sizes(semanticRole,size,locator(el));
       if (options.allowed_font_sizes?.length && !matchSize(options.allowed_font_sizes,size)) {
         sample('off_scale_font_size',{selector:locator(el),role:semanticRole,font_size_px:size});
       }
       for (const node of textNodes) {
         const range = document.createRange();
         range.selectNodeContents(node);
-        const clip = clippingAncestor(el,range.getBoundingClientRect(),2);
-        if (!clip || styleOf(clip).textOverflow === 'ellipsis' || parseInt(styleOf(clip).webkitLineClamp,10) > 0) continue;
-        sample('clipped_text_content',{selector:locator(el),clipped_by:locator(clip),text:node.textContent.trim().slice(0,65)});
-        break;
+        const textRect = range.getBoundingClientRect();
+        const clip = clippingAncestor(el,textRect,2);
+        if (clip && styleOf(clip).textOverflow !== 'ellipsis' && !(parseInt(styleOf(clip).webkitLineClamp,10) > 0)) {
+          sample('clipped_text_content',{selector:locator(el),clipped_by:locator(clip),...(live ? {} : {text:node.textContent.trim().slice(0,65)})});
+          break;
+        }
+        if (live && !clip && paintBounds.length < 130) {
+          for (const bounds of Array.from(range.getClientRects()).slice(0,4)) {
+            if (inView(bounds) && bounds.width > 2 && bounds.height > 2) paintBounds.push({el,bounds});
+          }
+        }
       }
       const background = simpleSurface(el);
-      if (!background) contrastUnknown++;
+      const foreground = rgba(style.webkitTextFillColor || style.color);
+      if (!background || !foreground) contrastUnknown++;
       else {
         contrastChecked++;
-        const foreground = rgba(style.webkitTextFillColor || style.color);
         const [light,dark] = [luminance(over(foreground,background)),luminance(background)].sort((a,b)=>b-a);
         const ratio = (light+.05)/(dark+.05);
         const min = size >= 24 || (size >= 18.6667 && Number(style.fontWeight) >= 700) ? 3 : 4.5;
         if (ratio < min) sample('low_text_contrast',{
-          selector:locator(el),text:label.slice(0,65),ratio:Number(ratio.toFixed(3)),minimum:min,
+          selector:locator(el),...(live ? {} : {text:label.slice(0,65)}),ratio:Number(ratio.toFixed(3)),minimum:min,
           foreground:style.webkitTextFillColor || style.color,
           background:'rgb(' + background.slice(0,3).map(v=>Math.round(v*255)).join(', ') + ')',
         });
       }
     }
-    if (isButton && !disabled) {
+    if (!live && isButton && !disabled) {
       const height = Math.round(rect.height*10)/10;
       const selector = locator(el);
       if (options.allowed_button_heights?.length && !matchSize(options.allowed_button_heights,height)) {
@@ -178,12 +232,37 @@ export const DESIGN_AUDIT = String.raw`(options, requestedWidth) => {
     }
     if (isControl && !disabled) {
       const ancestor = clippingAncestor(el.parentElement,rect);
-      const clippedBy = ancestor ? locator(ancestor) : rect.left < -1 || rect.right > doc.clientWidth + 1 ? 'viewport' : '';
+      const beyondViewport = rect.left < -1 || rect.right > vw + 1;
+      const clippedBy = ancestor ? locator(ancestor) : beyondViewport && (!live || !insideHorizontalScroller(el)) ? 'viewport' : '';
       if (clippedBy) sample('clipped_control',{selector:locator(el),clipped_by:clippedBy});
+      if (live && !clippedBy) {
+        const cover = coveredBy(el,rect);
+        if (cover) sample('covered_control',{selector:locator(el),covered_by:locator(cover),blocked_points:3});
+      }
     }
-    if (style.backgroundImage.includes('gradient(') && rect.width >= 100 && rect.height >= 48) {
+    if (!live && style.backgroundImage.includes('gradient(') && rect.width >= 100 && rect.height >= 48) {
       gradients++;
       if (gradientSamples.length < 6) gradientSamples.push(locator(el));
+    }
+  }
+  if (live) {
+    const pairs = new Set();
+    for (const [index, first] of paintBounds.entries()) {
+      if (performance.now() > deadline + 20) break;
+      const cover = coveredBy(first.el,first.bounds);
+      if (cover) sample('covered_text',{selector:locator(first.el),covered_by:locator(cover),blocked_points:3});
+      for (let i = index + 1; i < paintBounds.length; i++) {
+        const second = paintBounds[i];
+        if (first.el.contains(second.el) || second.el.contains(first.el)) continue;
+        const width = Math.min(first.bounds.right,second.bounds.right) - Math.max(first.bounds.left,second.bounds.left);
+        const height = Math.min(first.bounds.bottom,second.bounds.bottom) - Math.max(first.bounds.top,second.bounds.top);
+        if (width < 6 || height < 5 || width * height < Math.min(first.bounds.width * first.bounds.height, second.bounds.width * second.bounds.height) * .18) continue;
+        const selector = locator(first.el), overlaps = locator(second.el);
+        const key = [selector,overlaps].sort().join('\u0000');
+        if (pairs.has(key)) continue;
+        pairs.add(key);
+        sample('overlapping_text',{selector,overlaps,overlap_width_px:Math.round(width),overlap_height_px:Math.round(height)});
+      }
     }
   }
   const typography = Object.fromEntries([...formats].map(([role,values]) => [role,[...values.values()].sort((a,b)=>a.px-b.px)]));

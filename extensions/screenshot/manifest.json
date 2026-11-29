@@ -3,9 +3,15 @@
   "minimum_chrome_version": "125",
   "name": "Browsered Screenshot",
   "description": "Copy or save the visible page, the full scrollable page, or a region you select.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "permissions": ["activeTab", "clipboardWrite", "contextMenus", "scripting"],
   "background": { "service_worker": "background.js", "type": "module" },
+  "commands": {
+    "region-copy": {
+      "suggested_key": { "default": "Ctrl+Shift+X", "mac": "Command+Shift+X" },
+      "description": "Select and copy a screenshot"
+    }
+  },
   "action": {
     "default_title": "Browsered Screenshot",
     "default_popup": "popup.html",

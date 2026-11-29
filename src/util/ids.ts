@@ -27,6 +27,7 @@ export type Prefix =
   | 'crl' // crawl run
   | 'dmx' // document match hit
   | 'bat' // batch page visit
+  | 'study' // human interaction study
   | 'blob'; // stored payload
 
 const counters = new Map<Prefix, number>();
