@@ -825,7 +825,14 @@ the daemon home, and which Chromium was resolved and from where.
 
 ---
 
-## Optional background updates
+## Startup repair and optional background updates
+
+Use `scripts/mcp-launch.mjs` as the MCP entry point. The desktop launchers,
+`npm start`, and `npm run open` use it too. The launcher checks the compiled
+runtime and SQLite binding before starting. In a source checkout it installs
+missing dependencies, rebuilds a missing, stale, or incomplete build, and
+tries to repair a broken SQLite binding. It sends repair logs to stderr and
+preserves browser profiles and recordings.
 
 Register the MCP launcher with `npm run install-mcp -- --auto-update` or set
 `AGENTBROWSER_AUTO_UPDATE=1` in the environment of `scripts/mcp-launch.mjs`.
@@ -837,7 +844,9 @@ source checkout, and existing build are left in place.
 Only clean source checkouts pointing to the official HTTPS Git remote are
 eligible. The worker uses the committed lockfile, retains the last completed
 build when Git or npm fails, and records results in `updates/.../update.log`
-under the daemon home. Completed revisions are kept on disk. Set
+under the daemon home. If a staged build fails its startup check, Browsered
+starts the local checkout and the worker can rebuild that revision in a new
+cache directory. Completed revisions are kept on disk. Set
 `AGENTBROWSER_AUTO_UPDATE=0` to start the local checkout again. For manually
 started HTTP servers, use the same launcher with `--http`.
 

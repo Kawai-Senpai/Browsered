@@ -418,6 +418,7 @@ async function runOpenDetached(ctx: OpsContext, options: CliOptions): Promise<vo
   const args = process.argv.slice(1).filter((a) => a !== '--detach' && a !== '--background');
   const child = spawn(process.execPath, args, {
     detached: true,
+    windowsHide: true,
     stdio: ['ignore', logFd, logFd],
     env: process.env,
   });

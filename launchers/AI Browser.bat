@@ -8,7 +8,7 @@ setlocal EnableDelayedExpansion
 title AI Browser
 
 set "ROOT=%~dp0.."
-set "CLI=%ROOT%\dist\cli.js"
+set "CLI=%ROOT%\scripts\mcp-launch.mjs"
 
 REM ---- Node present? -----------------------------------------
 where node >nul 2>&1
@@ -22,27 +22,6 @@ if errorlevel 1 (
   echo.
   pause
   exit /b 1
-)
-
-REM ---- Built? Offer to build rather than just failing. --------
-if not exist "%CLI%" (
-  cls
-  echo.
-  echo   AI Browser has not been built yet.
-  echo.
-  set /p BUILD="   Build it now? This takes a minute. [Y/n] "
-  if /i "!BUILD!"=="n" exit /b 0
-  echo.
-  pushd "%ROOT%"
-  call npm install
-  call npm run build
-  popd
-  if not exist "%CLI%" (
-    echo.
-    echo   Build failed. Scroll up for the error.
-    pause
-    exit /b 1
-  )
 )
 
 :MENU

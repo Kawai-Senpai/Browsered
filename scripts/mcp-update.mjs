@@ -8,11 +8,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CLI_ENTRY, runNpm, runtimeError } from './mcp-runtime.mjs';
 
 const UPSTREAM = 'https://github.com/Kawai-Senpai/Browsered.git';
 const BRANCH = 'master';
 const REVISION = /^[a-f0-9]{40}$/;
-const ENTRY = join('dist', 'cli.js');
 const CHECK_INTERVAL = 10 * 60 * 1000;
 // Longer than the sum of subprocess timeouts. An interrupted worker can be retried.
 const LOCK_LIFETIME = 25 * 60 * 1000;
@@ -42,15 +42,22 @@ export function cleanCheckout(root, remote = UPSTREAM) {
   }
 }
 
-export function preparedUpdate(cache, base) {
+function stagedRecord(cache, base) {
   try {
-    const manifest = JSON.parse(readFileSync(join(cache, 'ready.json'), 'utf8'));
-    if (manifest.base !== base || !REVISION.test(manifest.revision) || manifest.revision === base) return undefined;
-    const path = join(cache, manifest.revision, ENTRY);
-    if (existsSync(path)) return { revision: manifest.revision, path };
+    const { base: source, revision, build = revision } = JSON.parse(readFileSync(join(cache, 'ready.json'), 'utf8'));
+    if (source !== base || typeof revision !== 'string' || !REVISION.test(revision) || revision === base) return undefined;
+    if (build !== revision && !new RegExp('^' + revision + '-[a-f0-9]{32}$').test(build)) return undefined;
+    const directory = join(cache, build);
+    return { revision, directory, path: join(directory, CLI_ENTRY), broken: join(cache, 'broken-' + build) };
   } catch {
     // Corrupt or missing metadata leaves the source checkout usable.
+    return undefined;
   }
+}
+
+export function preparedUpdate(cache, base) {
+  const ready = stagedRecord(cache, base);
+  if (ready && !existsSync(ready.broken) && existsSync(ready.path)) return { revision: ready.revision, path: ready.path };
   return undefined;
 }
 
@@ -59,17 +66,27 @@ function modifiedAt(path) {
   catch (error) { if (error.code === 'ENOENT') return 0; throw error; }
 }
 
-export function selectUpdate(root) {
+export function selectUpdate(root, validate = runtimeError) {
   if (process.env.AGENTBROWSER_AUTO_UPDATE !== '1') return undefined;
   const base = cleanCheckout(root);
   if (!base) return undefined;
   const id = createHash('sha256').update(resolve(root)).digest('hex').slice(0, 16);
   const home = resolve(process.env.AGENTBROWSER_HOME || join(homedir(), '.agent-browser'));
   const cache = join(home, 'updates', id, [process.platform, process.arch, process.versions.modules].join('-'));
-  const ready = preparedUpdate(cache, base);
+  let ready = preparedUpdate(cache, base);
   try {
     mkdirSync(cache, { recursive: true });
-    if (Date.now() - modifiedAt(join(cache, 'last-check')) >= CHECK_INTERVAL) {
+    const previous = stagedRecord(cache, base);
+    if (previous && !existsSync(previous.broken)) {
+      const error = validate(previous.directory);
+      if (error) {
+        ready = undefined;
+        console.error('[browserd] Staged build failed its startup check. Starting the local checkout.');
+        writeFileSync(previous.broken, error + '\n');
+      }
+    }
+    const lastCheck = modifiedAt(join(cache, 'last-check'));
+    if ((previous && modifiedAt(previous.broken) > lastCheck) || Date.now() - lastCheck >= CHECK_INTERVAL) {
       const log = openSync(join(cache, 'update.log'), 'a');
       try {
         const child = spawn(process.execPath, [worker, '--prepare', cache, base], {
@@ -88,28 +105,10 @@ export function selectUpdate(root) {
   return ready?.path;
 }
 
-function runBuild(directory, command, args, timeout) {
-  const result = spawnSync(command, args, {
-    cwd: directory, timeout, windowsHide: true, stdio: ['ignore', 2, 2],
-    env: { ...process.env, NODE_ENV: 'development', npm_config_update_notifier: 'false' },
-  });
-  if (result.error || result.status !== 0) {
-    throw result.error ?? new Error(command + ' ' + args.join(' ') + ' exited ' + (result.status ?? result.signal));
-  }
-}
-
-function runNpm(directory, args, timeout) {
-  // These arguments are fixed npm commands. The Windows npm launcher is a .cmd file.
-  if (process.platform === 'win32') {
-    return runBuild(directory, process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', ['npm', ...args].join(' ')], timeout);
-  }
-  return runBuild(directory, 'npm', args, timeout);
-}
-
-function publish(cache, base, revision) {
+function publish(cache, base, revision, build) {
   const temporary = join(cache, 'ready-' + randomUUID() + '.json');
   try {
-    writeFileSync(temporary, JSON.stringify({ base, revision }) + '\n', { flag: 'wx' });
+    writeFileSync(temporary, JSON.stringify({ base, revision, build }) + '\n', { flag: 'wx' });
     renameSync(temporary, join(cache, 'ready.json'));
   } finally {
     if (existsSync(temporary)) unlinkSync(temporary);
@@ -121,7 +120,12 @@ export async function prepareUpdate({ cache, base, remote = UPSTREAM }) {
   mkdirSync(cache, { recursive: true });
   const checked = join(cache, 'last-check');
   const lock = join(cache, 'checking');
-  if (Date.now() - modifiedAt(checked) < CHECK_INTERVAL) return 'recent_check';
+  const recentlyChecked = () => {
+    const lastCheck = modifiedAt(checked);
+    const previous = stagedRecord(cache, base);
+    return (!previous || modifiedAt(previous.broken) <= lastCheck) && Date.now() - lastCheck < CHECK_INTERVAL;
+  };
+  if (recentlyChecked()) return 'recent_check';
   if (Date.now() - modifiedAt(lock) >= LOCK_LIFETIME) {
     try { unlinkSync(lock); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -136,37 +140,41 @@ export async function prepareUpdate({ cache, base, remote = UPSTREAM }) {
   let staged;
   try {
     // A sibling launcher could have completed an update before we got the lock.
-    if (Date.now() - modifiedAt(checked) < CHECK_INTERVAL) return 'recent_check';
+    if (recentlyChecked()) return 'recent_check';
     writeFileSync(checked, new Date().toISOString() + '\n');
-    const previous = preparedUpdate(cache, base)?.revision ?? base;
+    const recorded = stagedRecord(cache, base);
+    const previous = recorded?.revision ?? base;
+    const repair = Boolean(recorded && !preparedUpdate(cache, base));
     const reference = 'refs/heads/' + BRANCH;
     const latest = output(git(cache, ['ls-remote', '--exit-code', remote, reference], 45_000)).split(/\s+/)[0];
     if (!REVISION.test(latest)) throw new Error('Upstream returned an invalid revision');
-    if (latest === previous) return 'current';
+    if (latest === previous && !repair) return 'current';
 
     staged = await mkdtemp(join(cache, 'stage-'));
     output(git(staged, ['clone', '--quiet', '--no-tags', '--single-branch', '--branch', BRANCH, '--', remote, '.'], 120_000));
     const revision = output(git(staged, ['rev-parse', 'HEAD']));
     if (!REVISION.test(revision)) throw new Error('Cloned checkout has an invalid revision');
-    if (revision === previous) return 'current';
+    if (revision === previous && !repair) return 'current';
     if (git(staged, ['merge-base', '--is-ancestor', previous, revision]).status !== 0) {
       throw new Error('Upstream revision is not a fast-forward from the current build');
     }
 
-    const destination = join(cache, revision);
-    if (!existsSync(join(destination, ENTRY))) {
+    let build = revision;
+    const reusable = !existsSync(join(cache, 'broken-' + build)) &&
+      existsSync(join(cache, build, CLI_ENTRY)) && !runtimeError(join(cache, build));
+    if (!reusable) {
+      if (existsSync(join(cache, build)) || existsSync(join(cache, 'broken-' + build))) {
+        build += '-' + randomUUID().replaceAll('-', '');
+      }
       runNpm(staged, ['ci', '--include=dev', '--no-audit', '--no-fund'], 360_000);
       runNpm(staged, ['run', 'build'], 120_000);
-      if (!existsSync(join(staged, ENTRY))) throw new Error('Build did not produce the Browsered entry point');
-      runBuild(staged, process.execPath, [ENTRY, '--tools'], 20_000);
-      if (existsSync(join(staged, 'node_modules', 'better-sqlite3', 'package.json'))) {
-        runBuild(staged, process.execPath, ['-e', "new (require('better-sqlite3'))(':memory:').close()"], 20_000);
-      }
+      const error = runtimeError(staged);
+      if (error) throw new Error('Staged build failed its startup check. ' + error);
       // Rename within the same filesystem. Completed builds never change while in use.
-      renameSync(staged, destination);
+      renameSync(staged, join(cache, build));
       staged = undefined;
     }
-    publish(cache, base, revision);
+    publish(cache, base, revision, build);
     return 'staged ' + revision;
   } finally {
     try {

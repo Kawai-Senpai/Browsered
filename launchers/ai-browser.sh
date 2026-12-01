@@ -8,7 +8,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CLI="$ROOT/dist/cli.js"
+CLI="$ROOT/scripts/mcp-launch.mjs"
 
 if ! command -v node >/dev/null 2>&1; then
   printf '\n  Node.js is not installed, or not on your PATH.\n'
@@ -16,16 +16,7 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-# Offer to build rather than just failing with a path error.
-if [ ! -f "$CLI" ]; then
-  printf '\n  AI Browser has not been built yet.\n\n'
-  read -r -p "  Build it now? This takes a minute. [Y/n] " reply
-  case "$reply" in
-    [nN]*) exit 0 ;;
-  esac
-  ( cd "$ROOT" && npm install && npm run build )
-  [ -f "$CLI" ] || { printf '\n  Build failed. Scroll up for the error.\n\n'; exit 1; }
-fi
+
 
 pause() { printf '\n'; read -r -p "  Press Enter to continue..." _; }
 

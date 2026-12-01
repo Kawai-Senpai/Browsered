@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cleanCheckout, preparedUpdate, prepareUpdate } from '../scripts/mcp-update.mjs';
@@ -57,6 +57,14 @@ writeFileSync('dist/cli.js','process.stdout.write(' + JSON.stringify(input) + ')
   ready = preparedUpdate(cache, base);
   assert.equal(ready.revision, third);
   assert.match(await readFile(ready.path, 'utf8'), /version three/);
+  const missingEntry = ready.path;
+  await unlink(missingEntry);
+  assert.equal(preparedUpdate(cache, base), undefined);
+  await restartCheck();
+  assert.equal(await prepareUpdate({ cache, base, remote }), 'staged ' + third);
+  ready = preparedUpdate(cache, base);
+  assert.equal(ready.revision, third);
+  assert.notEqual(ready.path, missingEntry, 'restaging a damaged build must use a new directory');
 
   await commit('bad build');
   await restartCheck();

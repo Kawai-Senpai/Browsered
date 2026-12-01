@@ -275,6 +275,49 @@ try {
   assert.deepEqual((await readdir(join(home, 'capsules'))).sort(), previousFiles);
   assert.equal(await evaluate(page, `!!${overlay}`), false);
   console.log('PASS the Select and copy shortcut sends the cropped PNG without a new tab or download');
+
+  // The popup fixture above needs a test-only host grant for CDP's synthetic
+  // popup clicks. Prove the actual shipped activeTab grant on the keyboard path.
+  await browser.close();
+  const bundled = await registry.launch({ profile: 'bundled-screenshots', headless: false });
+  const bundledPage = await bundled.resolvePageOrOpen();
+  await bundledPage.session.send('Page.navigate', { url: `http://127.0.0.1:${fixture.address().port}/` });
+  await eventually(() => evaluate(bundledPage, 'document.title === "Screenshot fixture"'), 'bundled fixture');
+  await bundledPage.session.send('Page.bringToFront');
+  await eventually(() => evaluate(bundledPage, 'document.hasFocus()'), 'bundled source focus');
+  const bundledWorker = await eventually(async () => {
+    for (const target of bundled.targets.list()) {
+      if (target.type !== 'service_worker' || !target.info.url.startsWith('chrome-extension://')) continue;
+      if (await evaluate(target, 'chrome.runtime.getManifest().name').catch(() => null) === 'Browsered Screenshot') {
+        return target;
+      }
+    }
+  }, 'bundled screenshot worker');
+  const toolbarPopupUrl = new URL('popup.html', bundledWorker.info.url).href;
+  await evaluate(bundledWorker, `(async () => {
+    const window = await chrome.windows.getLastFocused();
+    await chrome.windows.update(window.id, { focused: true });
+    await chrome.action.openPopup({ windowId: window.id });
+  })()`);
+  const toolbarPopup = await eventually(() => bundled.targets.list().find(target =>
+    target.type === 'other' && target.info.url === toolbarPopupUrl), 'real toolbar popup');
+  const shown = await eventually(() => evaluate(toolbarPopup, `document.readyState === 'complete' && ({
+    buttons: document.querySelectorAll('button[data-mode]').length,
+    width: innerWidth, height: innerHeight
+  })`), 'rendered toolbar menu');
+  assert.equal(shown.buttons, 4);
+  assert.ok(shown.width >= 270 && shown.height > 100, JSON.stringify(shown));
+  await toolbarPopup.session.send('Runtime.evaluate', { expression: 'window.close()' }).catch(() => {});
+  await bundledPage.session.send('Page.bringToFront');
+  await eventually(() => evaluate(bundledPage, 'document.hasFocus()'), 'source focus after closing the popup');
+  console.log('PASS the real toolbar popup renders all four functions with the stock extension');
+
+  await bundledPage.session.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...shortcut });
+  await bundledPage.session.send('Input.dispatchKeyEvent', { type: 'keyUp', ...shortcut });
+  await eventually(() => evaluate(bundledPage, `!!${overlay}`), 'unmodified extension shortcut overlay');
+  await bundledPage.session.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
+  await eventually(() => evaluate(bundledPage, `!${overlay}`), 'unmodified extension cancellation');
+  console.log('PASS the shipped bundled extension opens the selection with its normal activeTab grant');
 } finally {
   await registry.closeAll();
   stores.close();
