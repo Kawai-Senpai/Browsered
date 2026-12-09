@@ -1163,7 +1163,7 @@ debugger.*     enable, breakpoints, pause, resume, step, call_frames,
                evaluate_on_frame, inspect_object, wait_for_pause
 inspector.*    pick, picked, element, parents, children, snapshot, accessibility_tree
 profile.*      start/stop/status (presets: cpu, slow-page, hang, memory-leak, full)
-profiler.*     cpu, coverage, trace, long_tasks
+profiler.*     cpu, coverage, trace, long_tasks, trace.summary, scroll_jank
 memory.*       heap.snapshot, heap.compare, gc, usage
 time.*         install, freeze, run, jump, resume, set_fixed_date, set_wall_clock, virtual
 device.*       preset, viewport, orientation, reset

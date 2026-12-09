@@ -598,6 +598,266 @@ export async function longTasks(
   };
 }
 
+/* ----------------------------- trace summary ----------------------------- */
+
+/** Event names worth calling out, grouped by what they mean for a fix. */
+const TRACE_SIGNALS: Record<string, RegExp> = {
+  script: /^(?:FunctionCall|EvaluateScript|V8\.Execute|FireAnimationFrame|TimerFire|EventDispatch)$/,
+  style: /^(?:UpdateLayoutTree|RecalculateStyles|Blink\.Style\.UpdateTime)$/,
+  layout: /^(?:Layout|LocalFrameView::UpdateStyleAndLayout)$/,
+  paint: /^(?:Paint|LocalFrameView::RunPaintLifecyclePhase)$/,
+  raster: /^(?:RasterTask|GpuRasterBuffer::Playback)$/,
+  gpu_render_passes: /^SkiaOutputSurfaceImplOnGpu::FinishPaintRenderPass$/,
+  gpu_swap: /^SkiaOutputSurfaceImplOnGpu::SwapBuffers$/,
+  video_decode: /VideoDecoder|DoDecode|VideoFrame/,
+  image_decode: /^(?:ImageDecodeTask|Decode Image|ImageFrameGenerator::decode)/,
+};
+
+/**
+ * Where a recorded trace spent its time, by thread and by event, with a
+ * verdict. profiler.trace.long_tasks only looks at main-thread tasks, so a
+ * page that stutters because the GPU process is saturated (CSS filters or
+ * blend modes on playing video, big blurred layers re-rastered on scroll)
+ * reports "no long tasks" and the cause stays hidden. This is the view that
+ * tells the two apart.
+ */
+export async function traceSummary(
+  ctx: OpsContext,
+  args: { artifact_id: string; top?: number },
+): Promise<Record<string, unknown>> {
+  const row = ctx.stores.artifacts.require(args.artifact_id);
+  if (row.kind !== 'trace') {
+    throw new AgentBrowserError('wrong_kind', `Artifact ${args.artifact_id} is a ${row.kind}, not a trace.`);
+  }
+  if (row.size > 512 * 1024 * 1024) {
+    throw new AgentBrowserError('too_large', 'Traces over 512MB are not analyzable in-process.');
+  }
+  const top = Math.min(Math.max(args.top ?? 6, 1), 25);
+  const parsed = JSON.parse(readWholeArtifact(ctx, args.artifact_id));
+  const events: Array<Record<string, any>> = Array.isArray(parsed) ? parsed : (parsed.traceEvents ?? []);
+
+  const threadNames = new Map<string, string>();
+  const processNames = new Map<number, string>();
+  for (const e of events) {
+    if (e.ph !== 'M') continue;
+    if (e.name === 'thread_name') threadNames.set(`${e.pid}:${e.tid}`, String(e.args?.name ?? ''));
+    if (e.name === 'process_name') processNames.set(e.pid, String(e.args?.name ?? ''));
+  }
+
+  // Complete events per thread, in time order, to separate top-level time
+  // (real busy time) from nested events (which would double count).
+  const perThread = new Map<string, Array<{ ts: number; dur: number; name: string }>>();
+  let t0 = Infinity;
+  let t1 = -Infinity;
+  const signalMs: Record<string, number> = Object.fromEntries(Object.keys(TRACE_SIGNALS).map((k) => [k, 0]));
+  for (const e of events) {
+    if (e.ph !== 'X' || typeof e.dur !== 'number' || typeof e.ts !== 'number') continue;
+    const key = `${e.pid}:${e.tid}`;
+    let list = perThread.get(key);
+    if (!list) perThread.set(key, (list = []));
+    const name = String(e.name ?? '');
+    list.push({ ts: e.ts, dur: e.dur, name });
+    t0 = Math.min(t0, e.ts);
+    t1 = Math.max(t1, e.ts + e.dur);
+    for (const [signal, re] of Object.entries(TRACE_SIGNALS)) if (re.test(name)) signalMs[signal]! += e.dur / 1000;
+  }
+  const spanMs = Number.isFinite(t0) ? (t1 - t0) / 1000 : 0;
+  if (!spanMs) {
+    return { artifact_id: args.artifact_id, total_events: events.length, verdict: 'The trace has no timed events. Was anything happening while it recorded?' };
+  }
+
+  const threads = [...perThread.entries()].map(([key, list]) => {
+    list.sort((a, b) => a.ts - b.ts || b.dur - a.dur);
+    let busy = 0;
+    let openUntil = -Infinity;
+    const byName = new Map<string, number>();
+    for (const ev of list) {
+      if (ev.ts >= openUntil) {
+        busy += ev.dur;
+        openUntil = ev.ts + ev.dur;
+      }
+      byName.set(ev.name, (byName.get(ev.name) ?? 0) + ev.dur);
+    }
+    const pid = Number(key.split(':')[0]);
+    return {
+      thread: threadNames.get(key) || `tid ${key.split(':')[1]}`,
+      process: processNames.get(pid) || `pid ${pid}`,
+      busy_ms: Number((busy / 1000).toFixed(1)),
+      busy_share: Number((busy / 1000 / spanMs).toFixed(3)),
+      top_events: [...byName.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, top)
+        .map(([name, us]) => ({ name, ms: Number((us / 1000).toFixed(1)) })),
+    };
+  });
+  threads.sort((a, b) => b.busy_ms - a.busy_ms);
+
+  const share = (re: RegExp) => Math.max(0, ...threads.filter((t) => re.test(t.thread)).map((t) => t.busy_share));
+  const main = share(/^CrRendererMain$/);
+  const gpu = share(/^CrGpuMain$/);
+  const compositor = share(/^(?:Compositor|VizCompositorThread)$/);
+  const round = (n: number) => Number(n.toFixed(1));
+  const signals = Object.fromEntries(Object.entries(signalMs).map(([k, v]) => [k, round(v)]));
+
+  const findings: string[] = [];
+  if (gpu >= 0.4 && gpu > main * 1.5) {
+    findings.push(
+      `GPU-bound: the GPU main thread was busy ${Math.round(gpu * 100)}% of the time against ${Math.round(main * 100)}% for the page's main thread. ` +
+        'Usual causes: CSS filter, backdrop-filter or mix-blend-mode on large or video layers (each forces an offscreen pass every frame), ' +
+        'nested rounded clips around moving video, big blurred shadows on layers whose scale animates, too many full-screen composited layers. ' +
+        'SwapBuffers and Present also include waiting for the display, so compare with a trace of the page standing still.',
+    );
+  }
+  if (main >= 0.5) {
+    const heavy = ['script', 'style', 'layout', 'paint'].sort((a, b) => signalMs[b]! - signalMs[a]!)[0];
+    findings.push(
+      `Main-thread bound: the renderer main thread was busy ${Math.round(main * 100)}% of the time, mostly ${heavy}. ` +
+        (heavy === 'script' ? 'Run profiler.trace.long_tasks and profiler.cpu.start for the functions.' : 'Look for layout reads inside scroll or animation handlers, and for animating properties other than transform and opacity.'),
+    );
+  }
+  if (signalMs.video_decode! > spanMs * 0.05) {
+    findings.push(`Video decoding took ${round(signalMs.video_decode!)} ms (${Math.round((signalMs.video_decode! / spanMs) * 100)}% of the recording): play fewer clips at once and encode them closer to their display size.`);
+  }
+  if (signalMs.raster! > spanMs * 0.15) {
+    findings.push(`Rasterisation took ${round(signalMs.raster!)} ms: content is being repainted while it moves. Promote moving elements (will-change: transform) and avoid animating scale on layers with blur or large text.`);
+  }
+  if (!findings.length) {
+    findings.push(`No thread was saturated (page main ${Math.round(main * 100)}%, GPU ${Math.round(gpu * 100)}%, compositor ${Math.round(compositor * 100)}%). If frames still drop, look at the worst individual frames with profiler.scroll_jank or profiler.trace.long_tasks.`);
+  }
+
+  return {
+    artifact_id: args.artifact_id,
+    total_events: events.length,
+    recording_ms: round(spanMs),
+    busy_share: { renderer_main: main, gpu_main: gpu, compositor },
+    signals_ms: signals,
+    threads: threads.slice(0, 8),
+    verdict: findings.join(' '),
+  };
+}
+
+/* ---------------------------- scroll jank probe --------------------------- */
+
+/**
+ * In-page probe: scrolls from top to bottom one step per frame and records how
+ * long each frame took, bucketed by page section, plus the long-animation-frame
+ * entries (with the scripts responsible) where Chromium reports them.
+ */
+function scrollJankScript(o: { sections: string; step: number; settle: number; jankMs: number | null; maxFrames: number }): string {
+  return `(async () => {
+  const o = ${JSON.stringify(o)};
+  const raf = () => new Promise((r) => requestAnimationFrame(r));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const root = document.scrollingElement || document.documentElement;
+  const startY = root.scrollTop;
+  root.scrollTop = 0;
+  await sleep(o.settle);
+  // Refresh interval from idle frames, so the jank bar fits 60, 120 and 144 Hz screens.
+  const idle = [];
+  let last = await raf();
+  for (let i = 0; i < 24; i++) { const now = await raf(); idle.push(now - last); last = now; }
+  idle.sort((a, b) => a - b);
+  const refresh = idle[idle.length >> 1] || 16.7;
+  const jankMs = o.jankMs ?? Math.max(1.7 * refresh, 20);
+  const label = (el) => {
+    const h = el.querySelector('h1,h2,h3');
+    return (el.id ? '#' + el.id : '') || el.getAttribute('aria-label') || (h && h.textContent.trim().slice(0, 40)) || (el.tagName.toLowerCase() + (el.classList[0] ? '.' + el.classList[0] : ''));
+  };
+  const sections = [...document.querySelectorAll(o.sections)]
+    .filter((el) => el.offsetHeight > 0)
+    .map((el) => { const r = el.getBoundingClientRect(); return { name: label(el), top: r.top + root.scrollTop, bottom: r.bottom + root.scrollTop }; });
+  const loaf = [];
+  let po = null;
+  try {
+    po = new PerformanceObserver((l) => l.getEntries().forEach((e) => loaf.push({ t: e.startTime, d: e.duration, b: e.blockingDuration, scripts: (e.scripts || []).slice(0, 3).map((s) => (s.sourceFunctionName || s.invoker || '?') + ' @ ' + String(s.sourceURL || '').split('/').pop() + ' ' + Math.round(s.duration) + 'ms') })));
+    po.observe({ type: 'long-animation-frame', buffered: false });
+  } catch {}
+  const total = Math.max(0, root.scrollHeight - innerHeight);
+  const frames = [];
+  let y = 0;
+  last = await raf();
+  while (y < total && frames.length < o.maxFrames) {
+    y = Math.min(total, y + o.step);
+    root.scrollTop = y;
+    const now = await raf();
+    frames.push({ y: root.scrollTop, dt: now - last, t: now });
+    last = now;
+  }
+  await sleep(150);
+  po && po.disconnect();
+  root.scrollTop = startY;
+  const stats = (list) => {
+    const d = list.map((f) => f.dt).sort((a, b) => a - b);
+    const q = (p) => Math.round((d[Math.min(d.length - 1, Math.floor(p * d.length))] || 0) * 10) / 10;
+    return { frames: d.length, p50_ms: q(0.5), p95_ms: q(0.95), max_ms: Math.round(d[d.length - 1] || 0), janky: list.filter((f) => f.dt > jankMs).length };
+  };
+  const mid = innerHeight / 2;
+  const sectionOf = (fy) => { const s = sections.find((s) => fy + mid >= s.top && fy + mid < s.bottom); return s ? s.name : null; };
+  const bySection = sections.map((s) => ({ section: s.name, ...stats(frames.filter((f) => f.y + mid >= s.top && f.y + mid < s.bottom)) })).filter((s) => s.frames);
+  const worst = [...frames].sort((a, b) => b.dt - a.dt).slice(0, 8).map((f) => {
+    // The long-animation-frame entry that overlaps this frame's interval the most.
+    let l = null, best = 0;
+    for (const e of loaf) {
+      const overlap = Math.min(e.t + e.d, f.t + 4) - Math.max(e.t, f.t - f.dt);
+      if (overlap > best) { best = overlap; l = e; }
+    }
+    return { y: Math.round(f.y), section: sectionOf(f.y), ms: Math.round(f.dt), blocking_ms: l ? Math.round(l.b) : null, scripts: l ? l.scripts : [] };
+  });
+  return {
+    refresh_ms: Math.round(refresh * 10) / 10, jank_threshold_ms: Math.round(jankMs * 10) / 10, scroll_height: Math.round(total),
+    truncated: y < total, overall: stats(frames), by_section: bySection, worst_frames: worst,
+    long_animation_frames_supported: !!po, smooth_scroll_library: document.documentElement.classList.contains('lenis') ? 'lenis' : null,
+    hidden: document.hidden,
+  };
+})()`;
+}
+
+export async function scrollJank(
+  ctx: OpsContext,
+  args: ProfilerArgs & { sections?: string; step_px?: number; settle_ms?: number; jank_ms?: number; max_frames?: number },
+): Promise<Record<string, unknown>> {
+  const { instance, target } = await pageOf(ctx, args);
+  instance.requireControl('profiler.scroll_jank');
+  const opts = {
+    sections: args.sections ?? 'main > section, main > article, main > header, body > section, body > footer, footer, [data-section]',
+    step: Math.min(Math.max(args.step_px ?? 14, 2), 400),
+    settle: Math.min(Math.max(args.settle_ms ?? 1500, 0), 30_000),
+    jankMs: args.jank_ms ?? null,
+    maxFrames: Math.min(Math.max(args.max_frames ?? 3000, 60), 20_000),
+  };
+  const response = await target.session.send<{ result: { value?: any }; exceptionDetails?: { text: string; exception?: { description?: string } } }>(
+    'Runtime.evaluate',
+    { expression: scrollJankScript(opts), awaitPromise: true, returnByValue: true, userGesture: true },
+    opts.settle + opts.maxFrames * 60 + 30_000,
+  );
+  if (response.exceptionDetails) {
+    throw new AgentBrowserError('probe_failed', response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
+  }
+  const r = response.result.value as Record<string, any>;
+  const sectionsSorted = [...(r.by_section ?? [])].sort((a, b) => b.janky / b.frames - a.janky / a.frames);
+  const worstSection = sectionsSorted[0];
+  const scriptless = (r.worst_frames ?? []).filter((f: any) => !f.scripts?.length).length;
+  const notes: string[] = [];
+  if (r.hidden) notes.push('The tab was hidden while measuring, so Chromium throttled frames: bring it to the front (browser.reveal) and run again.');
+  if (r.overall?.frames) {
+    notes.push(`${r.overall.janky} of ${r.overall.frames} frames went over ${r.jank_threshold_ms} ms (display refresh ${r.refresh_ms} ms).`);
+  }
+  if (worstSection && worstSection.janky) {
+    notes.push(`Worst section: ${worstSection.section} (${worstSection.janky} janky of ${worstSection.frames}, p95 ${worstSection.p95_ms} ms).`);
+  }
+  if (scriptless >= 4) {
+    notes.push('Most of the slowest frames ran no script, so the cost is rendering (style, paint, raster, GPU compositing or video decode): record profiler.trace.start{preset:"rendering"} while scrolling, then profiler.trace.summary on it.');
+  } else if ((r.worst_frames ?? []).some((f: any) => f.scripts?.length)) {
+    notes.push('Scripts appear in the slowest frames: see worst_frames[].scripts, then profiler.cpu.start for detail.');
+  }
+  return {
+    target_id: target.handle,
+    ...r,
+    verdict: notes.join(' ') || 'Scrolling stayed within the frame budget.',
+    hint: 'The page is scrolled programmatically, one step per frame, then put back where it was. Numbers from a background or emulated tab run slower than on a real screen: compare runs against each other, not against 16.7 ms.',
+  };
+}
+
 /* ------------------------------- metrics --------------------------------- */
 
 export async function metrics(ctx: OpsContext, args: ProfilerArgs): Promise<Record<string, unknown>> {

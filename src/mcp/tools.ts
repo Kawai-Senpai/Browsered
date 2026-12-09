@@ -2075,6 +2075,28 @@ export const TOOLS: ToolDef[] = [
     readOnly: true,
   },
   {
+    name: 'profiler.trace.summary',
+    description:
+      'Where a recorded trace spent its time, by thread and event, with a verdict: GPU-bound, main-thread bound, video decode or raster heavy. Use it when scrolling or animation stutters but long_tasks finds nothing: that usually means the GPU process is saturated (CSS filters or blend modes on video, big re-rastered layers), which only this view shows.',
+    schema: { artifact_id: z.string(), top: z.number().optional() },
+    handler: op(profilerOps.traceSummary),
+    readOnly: true,
+  },
+  {
+    name: 'profiler.scroll_jank',
+    description:
+      'Scroll the page top to bottom one step per frame and report frame times per section (p50, p95, max, janky count), the worst frames with the scripts behind them (long-animation-frame), and a verdict. Answers "which part of the page stutters". The scroll position is restored afterwards. Pass sections (CSS) to choose the buckets.',
+    schema: {
+      ...scope,
+      sections: z.string().optional(),
+      step_px: z.number().optional(),
+      settle_ms: z.number().optional(),
+      jank_ms: z.number().optional(),
+      max_frames: z.number().optional(),
+    },
+    handler: op(profilerOps.scrollJank),
+  },
+  {
     name: 'memory.heap.snapshot',
     description: 'Take a heap snapshot, streamed straight to an artifact. Label it so you can diff two of them later.',
     schema: { ...scope, label: z.string().optional(), collect_garbage: z.boolean().optional(), save_path: z.string().optional() },

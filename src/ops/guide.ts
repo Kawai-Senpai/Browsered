@@ -1360,6 +1360,16 @@ const TASK_ROUTES = [
     task: 'Measure a loading placeholder across widths', tool: 'skeleton.capture',
     symptom: /loading placeholder|skeleton screen/,
   },
+  {
+    task: 'Find which part of a page stutters while scrolling', tool: 'profiler.scroll_jank',
+    symptom: /stutter|jank|choppy|laggy|hitch|dropped frames?|low fps|frame rate|scroll(?:ing)?.{0,20}(?:lag|slow|hangs?|freez)|(?:lag|slow|hangs?|freez).{0,20}scroll/,
+    needs: 'Bring the tab to the front first: hidden tabs are throttled. If the slowest frames ran no script, trace the scroll with profiler.trace.start{preset:"rendering"} and read it with profiler.trace.summary.',
+  },
+  {
+    task: 'Tell whether slowness is GPU, main thread or video decode', tool: 'profiler.trace.summary',
+    symptom: /gpu[- ]bound|gpu (?:usage|load)|compositor|render(?:ing)? cost|paint cost|raster|no long tasks/,
+    needs: 'Pass the artifact_id from profiler.trace.stop. A rendering-preset trace gives the clearest split.',
+  },
 ];
 
 interface Hit {
