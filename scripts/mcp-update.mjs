@@ -161,14 +161,14 @@ export async function prepareUpdate({ cache, base, remote = UPSTREAM }) {
 
     let build = revision;
     const reusable = !existsSync(join(cache, 'broken-' + build)) &&
-      existsSync(join(cache, build, CLI_ENTRY)) && !runtimeError(join(cache, build));
+      existsSync(join(cache, build, CLI_ENTRY)) && !runtimeError(join(cache, build), { strict: true });
     if (!reusable) {
       if (existsSync(join(cache, build)) || existsSync(join(cache, 'broken-' + build))) {
         build += '-' + randomUUID().replaceAll('-', '');
       }
       runNpm(staged, ['ci', '--include=dev', '--no-audit', '--no-fund'], 360_000);
       runNpm(staged, ['run', 'build'], 120_000);
-      const error = runtimeError(staged);
+      const error = runtimeError(staged, { strict: true });
       if (error) throw new Error('Staged build failed its startup check. ' + error);
       // Rename within the same filesystem. Completed builds never change while in use.
       renameSync(staged, join(cache, build));

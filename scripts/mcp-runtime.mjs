@@ -3,6 +3,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const CLI_ENTRY = join('dist', 'cli.js');
+// Two checks and the server itself must fit in a client's 30 second start limit.
+const PROBE_TIMEOUT = Number(process.env.AGENTBROWSER_PROBE_TIMEOUT_MS) || 6_000;
 
 export function runNpm(root, args, timeout) {
   // Only fixed npm arguments from the installer and updater reach this shell.
@@ -18,24 +20,35 @@ export function runNpm(root, args, timeout) {
   }
 }
 
-function probe(root, args) {
+/**
+ * What is wrong with the runtime, or undefined. A check that runs out of time
+ * proves nothing is broken: on a busy disk a healthy runtime can take longer
+ * than this to load. Repairing it then deletes and rebuilds working files, and
+ * the client gives up halfway. So a slow check passes unless `strict`, which
+ * is for a new build that nothing has run yet.
+ */
+function probe(root, args, strict = false) {
   const result = spawnSync(process.execPath, args, {
-    cwd: root, timeout: 15_000, windowsHide: true, encoding: 'utf8',
+    cwd: root, timeout: strict ? 60_000 : PROBE_TIMEOUT, windowsHide: true, encoding: 'utf8',
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   if (result.status === 0 && !result.error) return undefined;
+  if (result.error?.code === 'ETIMEDOUT' && !strict) {
+    console.error('[browserd] A startup check was slow (busy disk?). Starting without it.');
+    return undefined;
+  }
   return (result.error?.message || result.stderr?.trim() || `Node exited ${result.status ?? result.signal}`).slice(-4000);
 }
 
-function probeSqlite(root, packages) {
+function probeSqlite(root, packages, strict = false) {
   if (!packages['better-sqlite3']) return undefined;
-  return probe(root, ['-e', "new (require('better-sqlite3'))(':memory:').close()"]);
+  return probe(root, ['-e', "new (require('better-sqlite3'))(':memory:').close()"], strict);
 }
 
-export function runtimeError(root) {
+export function runtimeError(root, { strict = false } = {}) {
   try {
     const { dependencies = {} } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-    return probeSqlite(root, dependencies) ?? probe(root, [CLI_ENTRY, '--tools']);
+    return probeSqlite(root, dependencies, strict) ?? probe(root, [CLI_ENTRY, '--tools'], strict);
   } catch (error) {
     return error.message;
   }

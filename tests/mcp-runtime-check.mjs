@@ -28,24 +28,28 @@ writeFileSync('dist/cli.js', "import './support.js';");
 const value = readFileSync('src/sample.ts', 'utf8');
 writeFileSync('dist/support.js', 'console.log(' + JSON.stringify(value) + ');');
 `);
-  const launch = (expected, repaired, installed = false) => {
+  const launch = (expected, repaired, installed = false, env = {}) => {
     const result = spawnSync(process.execPath, [entry, '--tools'], {
       cwd: tmpdir(), timeout: 30_000, windowsHide: true, encoding: 'utf8',
-      env: { ...process.env, AGENTBROWSER_AUTO_UPDATE: '0' },
+      env: { ...process.env, AGENTBROWSER_AUTO_UPDATE: '0', ...env },
     });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), expected, 'repair logs must not reach MCP stdout');
     assert.equal(result.stderr.includes('Rebuilding the local runtime'), repaired, result.stderr);
     assert.equal(result.stderr.includes('Installing missing packages'), installed, result.stderr);
+    return result;
   };
   launch('first', true, true);
   launch('first', false);
+  // A check that runs out of time is a slow disk, not a broken build: start, repair nothing.
+  const slow = launch('first', false, false, { AGENTBROWSER_PROBE_TIMEOUT_MS: '1' });
+  assert.match(slow.stderr, /startup check was slow/);
   await unlink(join(root, 'dist', 'support.js'));
   launch('first', true);
   await writeFile(join(root, 'src', 'sample.ts'), 'updated');
   launch('updated', true);
   assert.equal(await readFile(join(root, 'src', 'sample.ts'), 'utf8'), 'updated');
-  console.log('Startup installed a missing dependency, repaired two incomplete builds, and rebuilt stale source.');
+  console.log('Startup installed a missing dependency, left a slow but healthy build alone, repaired two incomplete builds, and rebuilt stale source.');
 } finally {
   await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
